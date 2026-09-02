@@ -15,9 +15,8 @@ import json
 import re
 import signal
 import random
-import urllib.request
-import urllib.parse
-import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # ================= Configuration =================
@@ -27,9 +26,31 @@ SSH_USER = os.getenv("SSH_USER", "u691704582")
 SSH_PASS = os.getenv("SSH_PASS", "Mayo-1968!")
 WP_PATH = os.getenv("WP_PATH", "/home/u691704582/domains/neuropediatoolkit.org/public_html/")
 
-LLM_API_URL = os.getenv("LLM_API_URL", "http://192.168.0.100:1236/v1")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5-coder-7b-openvino")
+# Multi-GPU Load Balancing Pool (Intel ARC + AMD Radeon RX 480)
+DEFAULT_ENDPOINTS = [
+    {
+        "url": "http://192.168.0.100:1236/v1",
+        "model": "qwen2.5-coder-7b-instruct:2",
+        "name": "Intel-ARC (Khazad-dum)"
+    },
+    {
+        "url": "http://192.168.0.80:1234/v1",
+        "model": "qwen2.5-coder-7b-instruct [rx480 20.04t-s tool]",
+        "name": "AMD-RX480 (rpi5-4-hailo)"
+    }
+]
+
+raw_endpoints = os.getenv("LLM_ENDPOINTS_JSON", "")
+if raw_endpoints:
+    try:
+        LLM_ENDPOINTS = json.loads(raw_endpoints)
+    except:
+        LLM_ENDPOINTS = DEFAULT_ENDPOINTS
+else:
+    LLM_ENDPOINTS = DEFAULT_ENDPOINTS
+
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "300"))
+NUM_WORKERS = int(os.getenv("NUM_WORKERS", str(len(LLM_ENDPOINTS))))
 
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "350"))
 CYCLE_INTERVAL_HOURS = float(os.getenv("CYCLE_INTERVAL_HOURS", "24"))
@@ -39,6 +60,9 @@ ZOTERO_USER_ID = os.getenv("ZOTERO_USER_ID", "19955111")
 ZOTERO_API_KEY = os.getenv("ZOTERO_API_KEY", "JbIarZkaZSILanH84m6ehALe")
 
 RUNNING = True
+SSH_LOCK = threading.Lock()
+ENDPOINT_LOCK = threading.Lock()
+ENDPOINT_INDEX = 0
 
 def handle_signal(sig, frame):
     global RUNNING
@@ -47,6 +71,13 @@ def handle_signal(sig, frame):
 
 signal.signal(signal.SIGINT, handle_signal)
 signal.signal(signal.SIGTERM, handle_signal)
+
+def get_next_endpoint():
+    global ENDPOINT_INDEX
+    with ENDPOINT_LOCK:
+        ep = LLM_ENDPOINTS[ENDPOINT_INDEX % len(LLM_ENDPOINTS)]
+        ENDPOINT_INDEX += 1
+        return ep
 
 # ================= Remote Execution Helper =================
 def run_remote_php(php_code, timeout=90):
@@ -272,10 +303,8 @@ def addslashes_php(s):
     return s.replace('\\', '\\\\').replace("'", "\\'").replace('$', '\\$')
 
 # ================= LLM Article Rewriting Engine =================
-def generate_full_article_rewrite(post_title, post_content, references, has_zotpress):
-    """Uses LLM to completely rewrite and expand the article based on references."""
-    endpoint = f"{LLM_API_URL.rstrip('/')}/chat/completions"
-
+def generate_full_article_rewrite(post_title, post_content, references, has_zotpress, target_endpoint=None):
+    """Uses LLM Pool (Intel ARC + AMD RX 480) to rewrite and expand the article with automatic failover."""
     ref_text = ""
     if references:
         ref_text = "\n\n=== BIBLIOGRAFÍA / PAPERS CIENTÍFICOS DETECTADOS ===\n"
@@ -319,77 +348,130 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
         f"{ref_text}"
     )
 
-    payload = json.dumps({
-        "model": LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "temperature": 0.2,
-        "max_tokens": 1200
-    }).encode("utf-8")
+    endpoints_to_try = [target_endpoint] if target_endpoint else []
+    for ep in LLM_ENDPOINTS:
+        if ep not in endpoints_to_try:
+            endpoints_to_try.append(ep)
 
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "WP-Editorial-Rewriter/1.0"
+        "User-Agent": "WP-Editorial-Rewriter/2.0"
     }
 
-    req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=360) as response:
-                if response.status == 200:
-                    data = json.loads(response.read().decode("utf-8"))
-                    choices = data.get("choices", [])
-                    if choices and "message" in choices[0] and "content" in choices[0]["message"]:
-                        raw = choices[0]["message"]["content"].strip()
-                        
-                        # 1. Try standard JSON extraction
-                        json_str = raw
-                        if "```json" in raw:
-                            m = re.search(r"```json\s*(.*?)\s*```", raw, re.DOTALL)
-                            if m: json_str = m.group(1)
-                        elif "```" in raw:
-                            m = re.search(r"```\s*(.*?)\s*```", raw, re.DOTALL)
-                            if m: json_str = m.group(1)
+    for ep in endpoints_to_try:
+        endpoint_url = f"{ep['url'].rstrip('/')}/chat/completions"
+        payload = json.dumps({
+            "model": ep["model"],
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            "temperature": 0.2,
+            "max_tokens": 1200
+        }).encode("utf-8")
 
-                        try:
-                            return json.loads(json_str, strict=False)
-                        except:
-                            pass
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(endpoint_url, data=payload, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=LLM_TIMEOUT) as response:
+                    if response.status == 200:
+                        data = json.loads(response.read().decode("utf-8"))
+                        choices = data.get("choices", [])
+                        if choices and "message" in choices[0] and "content" in choices[0]["message"]:
+                            raw = choices[0]["message"]["content"].strip()
+                            
+                            # 1. Try standard JSON extraction
+                            json_str = raw
+                            if "```json" in raw:
+                                m = re.search(r"```json\s*(.*?)\s*```", raw, re.DOTALL)
+                                if m: json_str = m.group(1)
+                            elif "```" in raw:
+                                m = re.search(r"```\s*(.*?)\s*```", raw, re.DOTALL)
+                                if m: json_str = m.group(1)
 
-                        # 2. Fallback: regex extraction of fields
-                        score_m = re.search(r'"evaluation_score"\s*:\s*(\d+)', raw)
-                        summary_m = re.search(r'"changes_summary"\s*:\s*"([^"]+)"', raw)
-                        content_m = re.search(r'"rewritten_content"\s*:\s*"([\s\S]+?)"\s*\}', raw)
-                        
-                        if content_m:
-                            content_val = content_m.group(1).encode().decode('unicode_escape', 'ignore')
-                            return {
-                                "evaluation_score": int(score_m.group(1)) if score_m else 85,
-                                "changes_summary": summary_m.group(1) if summary_m else "Reelaboración y ampliación clínica completa",
-                                "rewritten_content": content_val
-                            }
-                        
-                        # 3. If raw is already HTML
-                        if "<h2" in raw or "<p>" in raw:
-                            return {
-                                "evaluation_score": 85,
-                                "changes_summary": "Reelaboración clínica ampliada",
-                                "rewritten_content": raw
-                            }
-        except Exception as e:
-            time.sleep(3)
-            if attempt == 2:
-                print(f"[WARN LLM] Error generando reelaboración editorial: {e}", flush=True)
+                            try:
+                                parsed = json.loads(json_str, strict=False)
+                                parsed["_node_name"] = ep.get("name", "Unknown")
+                                return parsed
+                            except:
+                                pass
+
+                            # 2. Fallback: regex extraction of fields
+                            score_m = re.search(r'"evaluation_score"\s*:\s*(\d+)', raw)
+                            summary_m = re.search(r'"changes_summary"\s*:\s*"([^"]+)"', raw)
+                            content_m = re.search(r'"rewritten_content"\s*:\s*"([\s\S]+?)"\s*\}', raw)
+                            
+                            if content_m:
+                                content_val = content_m.group(1).encode().decode('unicode_escape', 'ignore')
+                                return {
+                                    "evaluation_score": int(score_m.group(1)) if score_m else 85,
+                                    "changes_summary": summary_m.group(1) if summary_m else "Reelaboración y ampliación clínica completa",
+                                    "rewritten_content": content_val,
+                                    "_node_name": ep.get("name", "Unknown")
+                                }
+                            
+                            # 3. If raw is already HTML
+                            if "<h2" in raw or "<p>" in raw:
+                                return {
+                                    "evaluation_score": 85,
+                                    "changes_summary": "Reelaboración clínica ampliada",
+                                    "rewritten_content": raw,
+                                    "_node_name": ep.get("name", "Unknown")
+                                }
+            except Exception as e:
+                time.sleep(2)
 
     return None
+
+def process_single_post(idx, total, p):
+    """Processes a single post on an assigned GPU endpoint."""
+    if not RUNNING:
+        return False
+
+    ep = get_next_endpoint()
+    node_name = ep.get("name", "GPU")
+    print(f"\n[{idx+1}/{total}] 🚀 Procesando #{p['id']}: '{p['title']}' ({p['char_count']} chars) en {node_name}...", flush=True)
+
+    # 1. Extraer y consultar referencias bibliográficas (Zotero / DOI / PubMed)
+    refs = extract_and_fetch_references(p["content"], p["links"])
+    if refs:
+        print(f"   [{p['id']}] 📚 {len(refs)} Referencia(s) leída(s) para #{p['id']}", flush=True)
+    else:
+        print(f"   [{p['id']}] ℹ️ Sin referencias Zotpress detectadas. Reelaborando con base médica general.", flush=True)
+
+    # 2. Generar el artículo completo reelaborado en GPU
+    result = generate_full_article_rewrite(
+        post_title=p["title"],
+        post_content=p["content"],
+        references=refs,
+        has_zotpress=p["has_zotpress"],
+        target_endpoint=ep
+    )
+
+    if result and "rewritten_content" in result:
+        generated_node = result.get("_node_name", node_name)
+        print(f"   [{p['id']}] ✓ Artículo reelaborado en {generated_node} ({len(result['rewritten_content'])} chars).", flush=True)
+        print(f"   [{p['id']}] Resumen: {result.get('changes_summary', 'N/A')}", flush=True)
+
+        if AUTO_SAVE_PROPOSALS:
+            with SSH_LOCK:
+                saved = save_editorial_revision_proposal(p["id"], result, refs)
+            if saved:
+                print(f"   [{p['id']}] 💾 Propuesta de versión guardada en WordPress (lista para revisión en WP-Admin).", flush=True)
+        return True
+    else:
+        print(f"   [{p['id']}] [WARN] No se pudo generar la versión reelaborada para #{p['id']}.", flush=True)
+        return False
 
 # ================= Review Cycle =================
 def run_editorial_cycle():
     start_time = datetime.now()
     print(f"\n=======================================================", flush=True)
-    print(f"📖 INICIANDO CICLO DE REELABORACIÓN EDITORIAL: {start_time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f"📖 INICIANDO CICLO DE REELABORACIÓN EDITORIAL (DUAL-GPU PARALELO): {start_time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f"=======================================================", flush=True)
+    for ep in LLM_ENDPOINTS:
+        print(f"  • Nodo GPU Activo: {ep['name']} -> {ep['url']} (Modelo: {ep['model']})", flush=True)
+    print(f"  • Concurrencia: {NUM_WORKERS} workers simultáneos", flush=True)
     print(f"=======================================================", flush=True)
 
     posts = fetch_posts_to_review(limit=BATCH_SIZE)
@@ -397,45 +479,22 @@ def run_editorial_cycle():
         print("[✓] No hay entradas pendientes de reelaboración editorial.", flush=True)
         return
 
-    print(f"[*] Se han encontrado {len(posts)} entradas para analizar y reelaborar...", flush=True)
+    print(f"[*] Se han encontrado {len(posts)} entradas para analizar y reelaborar en paralelo...", flush=True)
 
     processed_count = 0
-    for idx, p in enumerate(posts):
-        if not RUNNING:
-            break
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        futures = []
+        for idx, p in enumerate(posts):
+            if not RUNNING:
+                break
+            futures.append(executor.submit(process_single_post, idx, len(posts), p))
 
-        print(f"\n[{idx+1}/{len(posts)}] Procesando entrada #{p['id']}: '{p['title']}' ({p['char_count']} caracteres)", flush=True)
-
-        # 1. Extraer y consultar referencias bibliográficas (Zotero / DOI / PubMed)
-        refs = extract_and_fetch_references(p["content"], p["links"])
-        if refs:
-            print(f"   -> 📚 {len(refs)} Referencia(s) detectada(s) y leída(s):", flush=True)
-            for r in refs:
-                print(f"      • [{r.get('source')}] {r.get('title')[:70]}...", flush=True)
-        else:
-            print(f"   -> ℹ️ Sin referencias Zotpress detectadas. Reelaborando con base médica general.", flush=True)
-
-        # 2. Generar el artículo completo reelaborado
-        result = generate_full_article_rewrite(
-            post_title=p["title"],
-            post_content=p["content"],
-            references=refs,
-            has_zotpress=p["has_zotpress"]
-        )
-
-        if result and "rewritten_content" in result:
-            print(f"   -> ✓ Artículo reelaborado con éxito ({len(result['rewritten_content'])} caracteres generados).", flush=True)
-            print(f"   -> Resumen: {result.get('changes_summary', 'N/A')}", flush=True)
-
-            if AUTO_SAVE_PROPOSALS:
-                saved = save_editorial_revision_proposal(p["id"], result, refs)
-                if saved:
-                    print(f"   -> 💾 Propuesta de versión guardada en WordPress (lista para revisión en WP-Admin).", flush=True)
-            processed_count += 1
-        else:
-            print(f"   -> [WARN] No se pudo generar la versión reelaborada para #{p['id']}.", flush=True)
-
-        time.sleep(1.0)
+        for f in futures:
+            try:
+                if f.result():
+                    processed_count += 1
+            except Exception as e:
+                print(f"[ERROR Worker] {e}", flush=True)
 
     duration = datetime.now() - start_time
     print(f"\n=======================================================", flush=True)
