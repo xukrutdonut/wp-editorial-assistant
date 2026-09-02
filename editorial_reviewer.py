@@ -506,7 +506,8 @@ def main():
     print("✍️ REELABORACIÓN EDITORIAL Y CONTROL DE VERSIONES IA", flush=True)
     print("=======================================================", flush=True)
     print(f"Host WordPress: {SSH_HOST}:{SSH_PORT} ({SSH_USER})", flush=True)
-    print(f"Servidor IA (LM Studio): {LLM_API_URL} (Modelo: {LLM_MODEL})", flush=True)
+    for ep in LLM_ENDPOINTS:
+        print(f"Servidor IA: {ep['name']} ({ep['url']} - {ep['model']})", flush=True)
     print(f"Lote por ciclo: {BATCH_SIZE} entradas | Frecuencia: Cada {CYCLE_INTERVAL_HOURS} horas", flush=True)
     print("=======================================================", flush=True)
 
