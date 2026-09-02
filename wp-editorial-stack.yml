@@ -1,0 +1,28 @@
+version: '3.8'
+
+services:
+  reviewer:
+    image: 192.168.0.101:5555/wp-editorial-reviewer:latest
+    environment:
+      - PYTHONUNBUFFERED=1
+      - SSH_HOST=89.117.169.108
+      - SSH_PORT=65002
+      - SSH_USER=u691704582
+      - SSH_PASS=Mayo-1968!
+      - WP_PATH=/home/u691704582/domains/neuropediatoolkit.org/public_html/
+      - LLM_API_URL=http://192.168.0.100:1236/v1
+      - LLM_MODEL=qwen2.5-coder-7b-openvino
+      - LLM_TIMEOUT=360
+      - BATCH_SIZE=350
+      - CYCLE_INTERVAL_HOURS=24
+      - AUTO_SAVE_PROPOSALS=true
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 15s
+        max_attempts: 10
+        window: 120s
+      placement:
+        constraints:
+          - node.role == manager
