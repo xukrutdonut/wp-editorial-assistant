@@ -30,19 +30,19 @@ SSH_USER = os.getenv("SSH_USER", "u691704582")
 SSH_PASS = os.getenv("SSH_PASS", "Mayo-1968!")
 WP_PATH = os.getenv("WP_PATH", "/home/u691704582/domains/neuropediatoolkit.org/public_html/")
 
-# Multi-GPU Load Balancing Pool (Intel ARC + AMD Radeon RX 480)
-# Both GPUs are exposed via LM Studio LMLink on port 1234.
-# Each model name includes the GPU prefix so LM Studio routes to the correct device.
+# Multi-GPU Load Balancing Pool (Intel ARC OpenVINO + AMD Radeon RX 480 Vulkan)
+# Intel Arc: OpenVINO GenAI server (puerto 8006) - los GGUF fallan por bug SYCL FLASH_ATTN_EXT
+# RX480: LM Studio Vulkan (puerto 1235)
 DEFAULT_ENDPOINTS = [
     {
-        "url": "http://192.168.0.100:1234/v1",
-        "model": "intel-arc-qwen2.5-coder-7b-instruct",
-        "name": "Intel-ARC (Khazad-dum)"
+        "url": "http://192.168.0.100:8006/v1",
+        "model": "qwen2.5-7b-instruct-int4-ov",
+        "name": "Intel-ARC OpenVINO (Khazad-dum)"
     },
     {
-        "url": "http://192.168.0.100:1234/v1",
-        "model": "rx480/qwen1.5-moe-a2.7b-chat@q4_k_m",
-        "name": "AMD-RX480 (Khazad-dum)"
+        "url": "http://192.168.0.100:1235/v1",
+        "model": "qwen2.5-coder-7b-instruct",
+        "name": "AMD-RX480 Vulkan (Khazad-dum)"
     }
 ]
 
