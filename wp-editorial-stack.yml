@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   reviewer:
-    image: 192.168.0.101:5555/wp-editorial-reviewer:latest
+    image: wp-editorial-reviewer:latest
     environment:
       - PYTHONUNBUFFERED=1
       - SSH_HOST=89.117.169.108
@@ -10,11 +10,13 @@ services:
       - SSH_USER=u691704582
       - SSH_PASS=Mayo-1968!
       - WP_PATH=/home/u691704582/domains/neuropediatoolkit.org/public_html/
-      - LLM_API_URL=http://192.168.0.100:1236/v1
-      - LLM_MODEL=qwen2.5-coder-7b-openvino
+      - LLM_API_URL=http://192.168.0.100:1234/v1
+      - LLM_MODEL=intel-arc-qwen2.5-coder-7b-instruct
+      - LLM_ENDPOINTS_JSON=[{"url":"http://192.168.0.100:1234/v1","model":"intel-arc-qwen2.5-coder-7b-instruct","name":"Intel-ARC (Khazad-dum)"},{"url":"http://192.168.0.100:1234/v1","model":"rx480/qwen1.5-moe-a2.7b-chat@q4_k_m","name":"AMD-RX480 (Khazad-dum)"}]
+      - NUM_WORKERS=4
       - LLM_TIMEOUT=360
       - BATCH_SIZE=350
-      - CYCLE_INTERVAL_HOURS=24
+      - CYCLE_INTERVAL_HOURS=1
       - AUTO_SAVE_PROPOSALS=true
     deploy:
       replicas: 1

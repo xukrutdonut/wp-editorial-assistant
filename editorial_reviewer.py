@@ -21,6 +21,7 @@ import urllib.parse
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from html.parser import HTMLParser
 
 # ================= Configuration =================
 SSH_HOST = os.getenv("SSH_HOST", "89.117.169.108")
@@ -30,16 +31,18 @@ SSH_PASS = os.getenv("SSH_PASS", "Mayo-1968!")
 WP_PATH = os.getenv("WP_PATH", "/home/u691704582/domains/neuropediatoolkit.org/public_html/")
 
 # Multi-GPU Load Balancing Pool (Intel ARC + AMD Radeon RX 480)
+# Both GPUs are exposed via LM Studio LMLink on port 1234.
+# Each model name includes the GPU prefix so LM Studio routes to the correct device.
 DEFAULT_ENDPOINTS = [
     {
-        "url": "http://192.168.0.100:1236/v1",
-        "model": "qwen2.5-coder-7b-instruct:2",
+        "url": "http://192.168.0.100:1234/v1",
+        "model": "intel-arc-qwen2.5-coder-7b-instruct",
         "name": "Intel-ARC (Khazad-dum)"
     },
     {
-        "url": "http://192.168.0.80:1234/v1",
-        "model": "qwen2.5-coder-7b-instruct [rx480 20.04t-s tool]",
-        "name": "AMD-RX480 (rpi5-4-hailo)"
+        "url": "http://192.168.0.100:1234/v1",
+        "model": "rx480/qwen1.5-moe-a2.7b-chat@q4_k_m",
+        "name": "AMD-RX480 (Khazad-dum)"
     }
 ]
 
@@ -183,8 +186,92 @@ def fetch_doi_metadata(doi):
         pass
     return None
 
+class TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.text = []
+        self.ignore = False
+        self.title = ""
+        self.desc = ""
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in ["script", "style", "nav", "footer", "header", "noscript", "svg"]:
+            self.ignore = True
+        if tag.lower() == "title":
+            self.in_title = True
+        if tag.lower() == "meta":
+            attr_dict = {k.lower(): v for k, v in attrs}
+            if attr_dict.get("name", "").lower() == "description" or attr_dict.get("property", "").lower() in ["og:description", "twitter:description"]:
+                if not self.desc:
+                    self.desc = attr_dict.get("content", "")
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ["script", "style", "nav", "footer", "header", "noscript", "svg"]:
+            self.ignore = False
+        if tag.lower() == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title and not self.title:
+            self.title = data.strip()
+        elif not self.ignore:
+            t = data.strip()
+            if t:
+                self.text.append(t)
+
+def fetch_url_summary(url):
+    """Fetches and extracts title, description, and content summary from a webpage or YouTube video."""
+    try:
+        # YouTube Video oEmbed metadata
+        if "youtube.com" in url or "youtu.be" in url:
+            try:
+                oembed_url = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(url) + "&format=json"
+                req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8"))
+                        t = data.get("title", "")
+                        a = data.get("author_name", "")
+                        return {
+                            "source": "YouTube Video",
+                            "url": url,
+                            "title": t,
+                            "abstract": f"Vídeo audiovisual de YouTube titulado '{t}', creado y publicado por '{a}'. Explica y visualiza conceptos neuropediátricos y semiológicos clave.",
+                            "type": "Vídeo"
+                        }
+            except Exception:
+                pass
+
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        })
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            if "text/html" in content_type or "application/xhtml" in content_type:
+                html_data = resp.read().decode("utf-8", errors="ignore")
+                parser = TextExtractor()
+                parser.feed(html_data)
+                body_sample = " ".join(parser.text[:120])
+                body_sample = re.sub(r'\s+', ' ', body_sample).strip()[:1800]
+                summary_text = parser.desc if parser.desc else body_sample
+                if parser.desc and body_sample and parser.desc not in body_sample:
+                    summary_text = f"{parser.desc} | {body_sample[:1200]}"
+                
+                return {
+                    "source": "Web / Recurso Enlazado",
+                    "url": url,
+                    "title": parser.title or url,
+                    "abstract": summary_text,
+                    "type": "Página Web / Recurso Clínico"
+                }
+    except Exception as e:
+        pass
+    return None
+
 def extract_and_fetch_references(post_content, links):
-    """Scans content for Zotpress shortcodes, DOIs, and PubMed links and fetches details."""
+    """Scans content for Zotpress shortcodes, DOIs, PubMed, and external webpage/video URLs."""
     references = []
 
     # 1. Detect Zotpress shortcodes
@@ -210,6 +297,23 @@ def extract_and_fetch_references(post_content, links):
                 if doi_info and (doi_info.get("title") or doi_info.get("abstract")):
                     references.append(doi_info)
                     break
+
+    # 3. Detect external URLs in post content and links (videos, scales, external clinical portals)
+    raw_urls = list(links) + re.findall(r'https?://[^\s"\'<>]+', post_content)
+    cleaned_urls = []
+    for u in raw_urls:
+        u_clean = u.rstrip('.,;()[]{}')
+        if any(ign in u_clean.lower() for ign in ['neuropediatoolkit.org', 'w.org', 'wordpress.org', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.css', '.js', 'doi.org']):
+            continue
+        if u_clean not in cleaned_urls:
+            cleaned_urls.append(u_clean)
+
+    # If post has few Zotpress references or is short, scrape up to 2 external URLs to analyze their contents
+    if len(references) < 2 and cleaned_urls:
+        for url in cleaned_urls[:2]:
+            web_info = fetch_url_summary(url)
+            if web_info and (web_info.get("title") or web_info.get("abstract")):
+                references.append(web_info)
 
     return references
 
@@ -310,44 +414,62 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
     """Uses LLM Pool (Intel ARC + AMD RX 480) to rewrite and expand the article with automatic failover."""
     ref_text = ""
     if references:
-        ref_text = "\n\n=== BIBLIOGRAFÍA / PAPERS CIENTÍFICOS DETECTADOS ===\n"
+        ref_text = "\n\n=== FUENTES BIBLIOGRÁFICAS Y CONTENIDO EXTRAÍDO DE ENLACES/VÍDEOS ===\n"
         for r in references:
-            ref_text += f"- Título del Paper: {r.get('title')}\n"
-            if r.get('authors'):
-                ref_text += f"  Autores: {r.get('authors')}\n"
-            if r.get('publication'):
-                ref_text += f"  Revista: {r.get('publication')}\n"
-            if r.get('doi'):
-                ref_text += f"  DOI: {r.get('doi')}\n"
-            if r.get('abstract'):
-                ref_text += f"  Resumen / Abstract del Paper:\n  \"\"\"{r.get('abstract')}\"\"\"\n"
+            src = r.get("source", "")
+            if "Web" in src or "YouTube" in src or "Recurso" in src or "Enlace" in src:
+                ref_text += f"- Recurso Enlazado ({r.get('type', 'Web')}): {r.get('title')}\n"
+                ref_text += f"  URL: {r.get('url')}\n"
+                ref_text += f"  Contenido / Resumen analizado de la web o vídeo:\n  \"\"\"{r.get('abstract')}\"\"\"\n\n"
+            else:
+                ref_text += f"- Paper / Cita: {r.get('title')}\n"
+                if r.get('authors'):
+                    ref_text += f"  Autores: {r.get('authors')}\n"
+                if r.get('publication'):
+                    ref_text += f"  Revista: {r.get('publication')}\n"
+                if r.get('doi'):
+                    ref_text += f"  DOI: {r.get('doi')}\n"
+                if r.get('abstract'):
+                    ref_text += f"  Resumen / Abstract del Paper:\n  \"\"\"{r.get('abstract')}\"\"\"\n\n"
 
     system_prompt = (
         "Eres un Editor Médico Senior, Neuropediatra y Especialista en Contenido Científico para 'Neuropedia Toolkit'.\n"
-        "Tu misión es REELABORAR Y DESARROLLAR COMPLETAMENTE el artículo de WordPress para convertirlo en una guía clínica rigurosa, clara y de alto valor formativo.\n\n"
-        "REGLAS OBLIGATORIAS:\n"
-        "1. APLICACIÓN DE LA EVIDENCIA:\n"
-        "   - Si se adjunta información de un paper o Zotero, explica detalladamente sus hallazgos, clasificaciones, criterios diagnósticos o algoritmos en el texto.\n"
-        "   - Si la entrada original era corta (solo un enlace o imagen), redacta el artículo clínico completo en base al paper o a la mejor evidencia neuropediátrica.\n\n"
-        "2. ESTRUCTURA DEL ARTÍCULO (HTML):\n"
-        "   - Introducción y contexto clínico.\n"
-        "   - Criterios diagnósticos / desarrollo de evidencia / algoritmo clínico.\n"
-        "   - Recomendaciones prácticas para la consulta.\n"
-        "   - Sección final de Bibliografía (conserva intactos los shortcodes [zotpress ...] si existían).\n\n"
-        "3. CONSERVACIÓN DE ELEMENTOS:\n"
-        "   - Conserva intactas las imágenes (<!-- wp:image --> o <img>) y shortcodes [zotpress ...] del original.\n\n"
-        "4. FORMATO DE RESPUESTA:\n"
+        "Tu misión es REELABORAR Y DESARROLLAR el artículo de WordPress adaptando la redacción y estructura DE FORMA ORGÁNICA Y ESPECÍFICA a la naturaleza del tema tratado.\n\n"
+        "REGLA FUNDAMENTAL PARA ENTRADAS BASADAS EN ENLACES O VÍDEOS (MÍNIMO TEXTO ORIGINAL):\n"
+        "Si la entrada original solo contiene un enlace (a una web, escala, portal, visor, PDF o vídeo) o un texto muy escueto, DEBES ANALIZAR A FONDO el contenido extraído de dicho enlace/vídeo para redactar un resumen clínico estructurado, completo y didáctico sobre el recurso (qué es, qué evalúa o aporta, su utilidad clínica en neuropediatría y cómo interpretarlo o utilizarlo). ES ESTRICTAMENTE OBLIGATORIO PRESERVAR el enlace o bloque multimedia original dentro del artículo resultante.\n\n"
+        "REGLA DE FLEXIBILIDAD ESTRUCTURAL:\n"
+        "PROHIBIDO utilizar una plantilla fija con secciones artificiales (como 'Criterios Diagnósticos', 'Algoritmo Clínico' o 'Recomendaciones Prácticas') en entradas donde no tengan sentido médico real.\n"
+        "La estructura de encabezados (h2, h3, h4) debe crearse a medida del contenido específico según su tipología:\n\n"
+        "TIPOLOGÍAS DE CONTENIDO Y SU ENFOQUE NATURAL:\n"
+        "1. FIGURAS, TABLAS O DIAGRAMAS:\n"
+        "   - El texto debe ser ESTRICTAMENTE EXPLICATIVO Y DESCRIPTIVO DEL CONTENIDO DE LA IMAGEN.\n"
+        "   - Conserva intacta la etiqueta de la imagen (<!-- wp:image --> o <img>).\n\n"
+        "2. ESCALAS DE VALORACIÓN, TESTS O FORMULARIOS (ej: PedNIHSS, HINE, SARA, BFMF, Battelle, Yale, Ashworth):\n"
+        "   - Explica: Objetivo funcional de la escala, rango de edad de aplicación, dominios/ítems que evalúa, interpretación de la puntuación (puntos de corte) y utilidad en la práctica clínica / seguimiento.\n\n"
+        "3. HERRAMIENTAS WEB, BASES DE DATOS, CALCULADORAS O BIOINFORMÁTICA:\n"
+        "   - Explica: Utilidad práctica de la herramienta para el neuropediatra, qué datos/parámetros se introducen o consultan, interpretación de los resultados y cómo ayuda a resolver dudas clínicas o genéticas.\n"
+        "   - CONSERVACIÓN OBLIGATORIA DE CALCULADORAS: Conserva intactos shortcodes de calculadora interactiva (ej: [Calculator id='...']).\n\n"
+        "4. VÍDEOS Y CONTENIDO AUDIOVISUAL / MULTIMEDIA (YouTube, Vimeo, vídeos incrustados o enlaces a webinars/clases):\n"
+        "   - Explica el objetivo del vídeo, las claves semiológicas, hallazgos clínicos o discusión que se expone en el material audiovisual analizado.\n"
+        "   - CONSERVACIÓN OBLIGATORIA DE VÍDEOS: Conserva intactos los bloques (<!-- wp:embed -->, <iframe>, <video>, [embed]...[/embed]) o enlaces.\n\n"
+        "5. GUÍAS INSTITUCIONALES, PROTOCOLOS O DOCUMENTOS OFICIALES:\n"
+        "   - Foco en la existencia, objetivos y recomendaciones clave de la guía para la consulta.\n"
+        "   - Conserva intactos los visores de PDF / shortcodes [zotpress ... type=\"file\"].\n\n"
+        "6. ENTIDADES CLÍNICAS Y SÍNDROMES:\n"
+        "   - Desarrolla el cuadro clínico: contexto neuropediátrico, bases genéticas/moleculares, diagnóstico diferencial y manejo clínico basado en la evidencia de los papers vinculados.\n\n"
+        "7. FORMATO DE RESPUESTA:\n"
         "   Responde OBLIGATORIAMENTE en JSON con esta estructura exacta:\n"
         "   {\n"
         '     "evaluation_score": 85,\n'
         '     "changes_summary": "Resumen conciso en 2 frases de las mejoras clínicas realizadas",\n'
-        '     "rewritten_content": "<h2>...</h2><p>Contenido completo reelaborado...</p>"\n'
+        '     "rewritten_content": "<h2>...</h2><p>Contenido orgánico adaptado...</p>"\n'
         "   }"
     )
 
+    post_content_sample = post_content[:5000] + ("\n[...texto previo omitido...]" if len(post_content) > 5000 else "")
     user_prompt = (
         f"Título del Artículo: {post_title}\n\n"
-        f"Contenido Actual:\n{post_content}\n"
+        f"Contenido Actual:\n{post_content_sample}\n"
         f"{ref_text}"
     )
 
@@ -370,7 +492,7 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
                 {"role": "user", "content": user_prompt}
             ],
             "temperature": 0.2,
-            "max_tokens": 1200
+            "max_tokens": 4096
         }).encode("utf-8")
 
         for attempt in range(2):
@@ -394,18 +516,25 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
 
                             try:
                                 parsed = json.loads(json_str, strict=False)
-                                parsed["_node_name"] = ep.get("name", "Unknown")
-                                return parsed
-                            except:
+                                if isinstance(parsed, dict) and "rewritten_content" in parsed:
+                                    parsed["_node_name"] = ep.get("name", "Unknown")
+                                    return parsed
+                            except Exception:
                                 pass
 
                             # 2. Fallback: regex extraction of fields
                             score_m = re.search(r'"evaluation_score"\s*:\s*(\d+)', raw)
                             summary_m = re.search(r'"changes_summary"\s*:\s*"([^"]+)"', raw)
-                            content_m = re.search(r'"rewritten_content"\s*:\s*"([\s\S]+?)"\s*\}', raw)
+                            content_m = re.search(r'"rewritten_content"\s*:\s*"(.*)', raw, re.DOTALL)
                             
                             if content_m:
-                                content_val = content_m.group(1).encode().decode('unicode_escape', 'ignore')
+                                raw_content = content_m.group(1)
+                                # Remove trailing markdown or JSON braces if present
+                                raw_content = re.sub(r'"\s*\}\s*```?$', '', raw_content).rstrip('"\n\r\t }')
+                                try:
+                                    content_val = raw_content.encode().decode('unicode_escape', 'ignore')
+                                except Exception:
+                                    content_val = raw_content
                                 return {
                                     "evaluation_score": int(score_m.group(1)) if score_m else 85,
                                     "changes_summary": summary_m.group(1) if summary_m else "Reelaboración y ampliación clínica completa",
@@ -413,15 +542,17 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
                                     "_node_name": ep.get("name", "Unknown")
                                 }
                             
-                            # 3. If raw is already HTML
-                            if "<h2" in raw or "<p>" in raw:
+                            # 3. If raw is already HTML or markdown
+                            if "<h2" in raw or "<p>" in raw or "##" in raw:
+                                clean_raw = re.sub(r'```(?:html|markdown)?', '', raw).strip()
                                 return {
                                     "evaluation_score": 85,
                                     "changes_summary": "Reelaboración clínica ampliada",
-                                    "rewritten_content": raw,
+                                    "rewritten_content": clean_raw,
                                     "_node_name": ep.get("name", "Unknown")
                                 }
             except Exception as e:
+                print(f"   [{ep.get('name')}] ⚠️ Intento {attempt+1}/2 error: {e}", flush=True)
                 time.sleep(2)
 
     return None
@@ -452,6 +583,30 @@ def process_single_post(idx, total, p):
     )
 
     if result and "rewritten_content" in result:
+        # Garantía programática 1: Asegurar que todas las calculadoras interactivas originales se preserven
+        calc_shortcodes = re.findall(r'\[(?:[cC]alculator|cb_calculator|wpc_calc)[^\]]*\]', p["content"], re.IGNORECASE)
+        for cs in calc_shortcodes:
+            if cs.lower() not in result["rewritten_content"].lower():
+                if '</h2>' in result["rewritten_content"]:
+                    result["rewritten_content"] = result["rewritten_content"].replace('</h2>', f'</h2>\n\n<p>{cs}</p>\n', 1)
+                else:
+                    result["rewritten_content"] = f'<p>{cs}</p>\n\n' + result["rewritten_content"]
+
+        # Garantía programática 2: Asegurar que vídeos e incrustaciones multimedia originales se preserven
+        embed_blocks = re.findall(r'<!-- wp:embed.*?<!-- /wp:embed -->|<iframe[\s\S]*?</iframe>|<video[\s\S]*?</video>|\[embed\][\s\S]*?\[/embed\]', p["content"], re.IGNORECASE)
+        for eb in embed_blocks:
+            if eb.strip() not in result["rewritten_content"]:
+                # Comprobar si al menos la URL del vídeo está presente
+                url_m = re.search(r'https?://[^\s"\'<>]+', eb)
+                if not (url_m and url_m.group(0) in result["rewritten_content"]):
+                    result["rewritten_content"] += f"\n\n{eb}\n"
+
+        # Garantía programática 3: Asegurar que enlaces externos clave se preserven
+        for link in p.get("links", []):
+            if link and link.strip() and link not in result["rewritten_content"]:
+                if not any(ign in link.lower() for ign in ['neuropediatoolkit.org', 'w.org', '.png', '.jpg', '.jpeg', '.gif', '.svg']):
+                    result["rewritten_content"] += f'\n\n<p><a href="{link}" target="_blank" rel="noopener noreferrer">🔗 Consultar recurso enlazado: {p["title"]}</a></p>'
+
         generated_node = result.get("_node_name", node_name)
         print(f"   [{p['id']}] ✓ Artículo reelaborado en {generated_node} ({len(result['rewritten_content'])} chars).", flush=True)
         print(f"   [{p['id']}] Resumen: {result.get('changes_summary', 'N/A')}", flush=True)
