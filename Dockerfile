@@ -4,6 +4,7 @@ FROM python:3.11-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     sshpass \
     netcat-openbsd \
+
     openssh-client \
     curl \
     ca-certificates \
@@ -18,6 +19,7 @@ COPY editorial_reviewer.py .
 COPY editorial_media.py .
 COPY figure_gate.py .
 COPY figure_audit.py .
+
 
 ENV PYTHONUNBUFFERED=1
 ENV SSH_HOST=89.117.169.108

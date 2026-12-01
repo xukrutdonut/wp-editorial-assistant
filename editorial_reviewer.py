@@ -14,6 +14,7 @@ import time
 import json
 import re
 import html
+
 import signal
 import random
 import subprocess
@@ -42,6 +43,7 @@ DEFAULT_ENDPOINTS = [
         "url": "http://192.168.0.100:8090/v1",
         "model": "qwen3.8-35b-a3b",
         "name": "ninfer V100 Qwen3.8 35B A3B"
+
     }
 ]
 
@@ -60,39 +62,14 @@ LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "300"))
 ORIGINAL_ENDPOINTS = [dict(ep) for ep in LLM_ENDPOINTS]
 HEALTH_WAIT_SECONDS = int(os.getenv("LLM_HEALTH_WAIT", "420"))
 HEALTH_PROBE_TIMEOUT = int(os.getenv("LLM_HEALTH_PROBE_TIMEOUT", "25"))
+
 NUM_WORKERS = int(os.getenv("NUM_WORKERS", str(len(LLM_ENDPOINTS))))
 
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "350"))
 CYCLE_INTERVAL_HOURS = float(os.getenv("CYCLE_INTERVAL_HOURS", "24"))
 AUTO_SAVE_PROPOSALS = os.getenv("AUTO_SAVE_PROPOSALS", "true").lower() in ("true", "1", "yes")
 
-# ================= Puerta nocturna: horario, GPU idle y cuota diaria =================
-DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "10"))            # máx. entradas reelaboradas/día
-WORK_WINDOW = os.getenv("WORK_WINDOW", "23:00-07:00")        # franja nocturna (nadie usa el ordenador)
-RETRY_MAX = int(os.getenv("RETRY_MAX", "3"))                 # regeneraciones máx. por entrada tras rechazo
-STATE_DIR = os.getenv("EDITORIAL_STATE_DIR", "/data")
-GPU_IDLE_REQUIRED = os.getenv("GPU_IDLE_REQUIRED", "true").lower() in ("true", "1", "yes")
-GPU_BUSY_MAX_PCT = float(os.getenv("GPU_BUSY_MAX_PCT", "20"))
-GPU_SSH_HOST = os.getenv("GPU_SSH_HOST", "192.168.0.100")
-GPU_SSH_USER = os.getenv("GPU_SSH_USER", "arkantu")
-GPU_CARD = os.getenv("GPU_CARD", "card1")
-GPU_PROBE_TIMEOUT = int(os.getenv("GPU_PROBE_TIMEOUT", "90"))
-SLOT_POLL_SECONDS = int(os.getenv("SLOT_POLL_SECONDS", "300"))
-TEST_MODE = os.getenv("TEST_MODE", "").strip().lower() in ("1", "true", "yes")
-
-# Pruebas: fuerza el procesamiento de una única entrada por ID, ignorando los
-# filtros de elegibilidad (estado de revisión previo, retry_count, etc.).
-FORCE_POST_ID = int(os.getenv("FORCE_POST_ID", "0") or 0)
-GPU_SSH_KEY = os.getenv("GPU_SSH_KEY", "/run/secrets/gpu_ssh_key")  # clave para sondear .100
-
-ZOTERO_USER_ID = os.getenv("ZOTERO_USER_ID", "19955111")
-ZOTERO_API_KEY = os.getenv("ZOTERO_API_KEY", "JbIarZkaZSILanH84m6ehALe")
-
-# Zotero MCP server (semantic search + bibliography export via MCP protocol)
-ZOTERO_MCP_URL = os.getenv("ZOTERO_MCP_URL", "http://192.168.0.100:8765/sse")
-ZOTERO_MCP_ENABLED = os.getenv("ZOTERO_MCP_ENABLED", "true").lower() in ("true", "1", "yes")
-ZOTERO_MCP_SEARCH_LIMIT = int(os.getenv("ZOTERO_MCP_SEARCH_LIMIT", "5"))
-
+# ================= Puerta nocturna: horario, GPU idle y cuota diaria ==========
 RUNNING = True
 SSH_LOCK = threading.Lock()
 ENDPOINT_LOCK = threading.Lock()
@@ -115,6 +92,7 @@ def get_next_endpoint():
 
 # ================= Remote Execution Helper =================
 def run_remote_php(php_code, timeout=120):
+
     """Executes a PHP snippet in the remote WordPress environment using WP-CLI."""
     local_temp = f"/tmp/wp_review_{int(time.time()*1000)}_{random.randint(100,999)}.php"
     remote_temp = f"/home/{SSH_USER}/tmp/{os.path.basename(local_temp)}"
@@ -131,12 +109,14 @@ def run_remote_php(php_code, timeout=120):
             "-o", "ServerAliveCountMax=3",
         ]
 
+
     scp_cmd = [
         "sshpass", "-p", SSH_PASS,
         "scp", "-P", SSH_PORT,
         "-o", "StrictHostKeyChecking=no",
         "-o", "ConnectTimeout=30",
     ] + socks_opts + [
+
         local_temp, f"{SSH_USER}@{SSH_HOST}:{remote_temp}"
     ]
     try:
@@ -160,6 +140,7 @@ def run_remote_php(php_code, timeout=120):
         "-o", "StrictHostKeyChecking=no",
         "-o", "ConnectTimeout=30",
     ] + socks_opts + [
+
         f"{SSH_USER}@{SSH_HOST}",
         f"wp --path={WP_PATH} eval-file {remote_temp} && rm -f {remote_temp}"
     ]
@@ -175,203 +156,7 @@ def run_remote_php(php_code, timeout=120):
 
     return res_ssh.stdout
 
-# ================= Puerta nocturna: horario, GPU idle, cuota y feedback =================
-try:
-    from zoneinfo import ZoneInfo
-    LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Madrid"))
-except Exception:
-    LOCAL_TZ = None
-
-def now_local():
-    return datetime.now(LOCAL_TZ) if LOCAL_TZ else datetime.now()
-
-def _parse_window(spec):
-    """'23:00-07:00' -> (minuto_inicio, minuto_fin); admite franjas que cruzan medianoche."""
-    try:
-        a, b = spec.split("-")
-        h1, m1 = (int(x) for x in a.strip().split(":"))
-        h2, m2 = (int(x) for x in b.strip().split(":"))
-        return h1 * 60 + m1, h2 * 60 + m2
-    except Exception:
-        return 23 * 60, 7 * 60
-
-WORK_START_MIN, WORK_END_MIN = _parse_window(WORK_WINDOW)
-
-def in_work_window(now=None):
-    now = now or now_local()
-    cur = now.hour * 60 + now.minute
-    if WORK_START_MIN <= WORK_END_MIN:
-        return WORK_START_MIN <= cur < WORK_END_MIN
-    return cur >= WORK_START_MIN or cur < WORK_END_MIN
-
-def _minutes_until(target_min, now=None):
-    now = now or now_local()
-    d = target_min - (now.hour * 60 + now.minute)
-    return d if d > 0 else d + 24 * 60
-
-def _sleep_running(seconds):
-    end = time.time() + seconds
-    while RUNNING and time.time() < end:
-        time.sleep(min(5, max(1, end - time.time())))
-
-# --- Cuota diaria persistente (volumen /data) ---
-def _state_path():
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-    except Exception:
-        pass
-    return os.path.join(STATE_DIR, "editorial_daily.json")
-
-def load_daily_count():
-    try:
-        with open(_state_path(), "r", encoding="utf-8") as f:
-            st = json.load(f)
-        if st.get("date") == now_local().strftime("%Y-%m-%d"):
-            return int(st.get("count", 0))
-    except Exception:
-        pass
-    return 0
-
-def save_daily_count(count):
-    try:
-        with open(_state_path(), "w", encoding="utf-8") as f:
-            json.dump({"date": now_local().strftime("%Y-%m-%d"), "count": int(count),
-                       "updated": now_local().strftime("%Y-%m-%d %H:%M:%S")}, f)
-    except Exception as exc:
-        print(f"[WARN] No se pudo persistir el contador diario: {exc}", flush=True)
-
-def remaining_quota():
-    return max(0, DAILY_LIMIT - load_daily_count())
-
-# --- GPU idle de Khazad-dum via rc6 residency (sin root, por SSH) ---
-def _gpu_key():
-    """Swarm monta los secrets en 0444 y ssh rechaza claves laxas: copia a /tmp con 0600."""
-    if not GPU_SSH_KEY or not os.path.exists(GPU_SSH_KEY):
-        return None
-    dst = "/tmp/.gpu_ssh_key"
-    try:
-        if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(GPU_SSH_KEY):
-            with open(GPU_SSH_KEY, "rb") as src, open(dst, "wb") as out:
-                out.write(src.read())
-            os.chmod(dst, 0o600)
-        return dst
-    except Exception as exc:
-        print(f"[GPU] ⚠️ No se pudo preparar la clave SSH ({exc}); se intentará sin clave.", flush=True)
-        return None
-
-def gpu_busy_pct():
-    """Devuelve (busy_pct, freq_mhz) de la iGPU de GPU_SSH_HOST, o (None, None).
-
-    rc6_residency_ms es un contador acumulado de tiempo con la GPU aparcada:
-    delta ~= ventana de muestreo => idle; delta ~= 0 => GPU a plena carga."""
-    remote = (
-        f'd="{GPU_CARD}"; '
-        f'r0=$(cat /sys/class/drm/$d/gt/gt0/rc6_residency_ms); '
-        f'sleep 5; '
-        f'r1=$(cat /sys/class/drm/$d/gt/gt0/rc6_residency_ms); '
-        f'f=$(cat /sys/class/drm/$d/gt/gt0/rps_cur_freq_mhz); '
-        f"awk -v r0=$r0 -v r1=$r1 -v f=$f 'BEGIN{{b=100-(r1-r0)/5000*100; if(b<0)b=0; printf \"%.1f %s\\n\", b, f}}'"
-    )
-    cmd = [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
-    ]
-    key = _gpu_key()
-    if key:
-        cmd += ["-i", key]
-    cmd += [f"{GPU_SSH_USER}@{GPU_SSH_HOST}", remote]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=GPU_PROBE_TIMEOUT)
-        if res.returncode == 0 and res.stdout.strip():
-            parts = res.stdout.strip().split()
-            return float(parts[0]), parts[1]
-        print(f"[GPU] ⚠️ Probe falló (rc={res.returncode}): {res.stderr.strip()[:200]}", flush=True)
-    except Exception as exc:
-        print(f"[GPU] ⚠️ No se pudo medir la GPU de {GPU_SSH_HOST}: {exc}", flush=True)
-    return None, None
-
-def gpu_is_idle():
-    if not GPU_IDLE_REQUIRED:
-        return True
-    busy, freq = gpu_busy_pct()
-    if busy is None:
-        print(f"[GPU] ⛔ Sin datos de GPU ({GPU_SSH_HOST}): no se arranca ciclo (fail-closed).", flush=True)
-        return False
-    idle = busy < GPU_BUSY_MAX_PCT
-    print(f"[GPU] {GPU_SSH_HOST}: {busy:.1f}% uso (freq {freq} MHz, umbral {GPU_BUSY_MAX_PCT:.0f}%) -> "
-          f"{'IDLE ✔' if idle else 'OCUPADA ✘'}", flush=True)
-    return idle
-
-def wait_for_slot():
-    """Bloquea hasta que se cumplan: franja nocturna + GPU idle + cuota diaria disponible."""
-    while RUNNING:
-        quota = remaining_quota()
-        if FORCE_POST_ID:
-            print("[FORCE] Testing de una sola entrada: se obvian franja, GPU y cuota.", flush=True)
-            return True
-        if quota <= 0:
-            print(f"[CUOTA] Límite diario alcanzado ({load_daily_count()}/{DAILY_LIMIT}). "
-                  f"Nueva ventana en {_minutes_until(0)} min.", flush=True)
-        elif TEST_MODE:
-            print("[TEST] TEST_MODE activo: se obvian franja horaria y probe de GPU.", flush=True)
-            return True
-        elif not in_work_window():
-            print(f"[HORARIO] Fuera de la franja nocturna ({WORK_WINDOW}, ahora {now_local():%H:%M}). "
-                  f"Arranque en ~{_minutes_until(WORK_START_MIN)} min.", flush=True)
-        elif not gpu_is_idle():
-            print(f"[GPU] GPU en uso por el usuario; reintento en {SLOT_POLL_SECONDS // 60} min.", flush=True)
-        else:
-            return True
-        _sleep_running(SLOT_POLL_SECONDS)
-    return False
-
-# --- Feedback de rechazos (encuesta del hub WP) ---
-def fetch_feedback_context(post_id):
-    """Lee los rechazos registrados (global + de esta entrada) para guiar la propuesta."""
-    php = f"""<?php
-$all = get_option('npt_editorial_feedback_log', array());
-if (!is_array($all)) $all = array();
-$own = get_post_meta({post_id}, '_editorial_feedback', true);
-$own = is_array($own) ? $own : array();
-echo json_encode(array('global' => array_slice($all, -30), 'own' => array_slice($own, -5)));
-"""
-    out = run_remote_php(php)
-    try:
-        data = json.loads(out.strip()) if out else {}
-    except Exception:
-        data = {}
-    glob = data.get("global") or []
-    own = data.get("own") or []
-    if not glob and not own:
-        return ""
-    counts, comments, seen = {}, [], set()
-    for e in list(glob) + list(own):
-        if not isinstance(e, dict):
-            continue
-        identity = tuple(str(e.get(k, "")) for k in ("date", "reason_key", "reason", "comment"))
-        if identity in seen:
-            continue
-        seen.add(identity)
-        r = str(e.get("reason", "")).strip()
-        if r:
-            counts[r] = counts.get(r, 0) + 1
-        c = str(e.get("comment", "")).strip()
-        if c and c not in comments:
-            comments.append(c)
-    lines = []
-    if counts:
-        lines.append("Motivos por los que el editor humano ha RECHAZADO propuestas anteriores:")
-        for r, n in sorted(counts.items(), key=lambda kv: -kv[1]):
-            lines.append(f"- {r} ({n})")
-    if comments:
-        lines.append("Comentarios textuales del editor (los más recientes):")
-        for c in comments[-5:]:
-            lines.append(f'- "{c[:300]}"')
-    if own:
-        lines.append("ATENCIÓN: este artículo ya fue rechazado antes. No repitas el enfoque descartado; "
-                     "corrige de forma explícita los defectos señalados.")
-    return "\n".join(lines)
-
+# ================= Puerta nocturna: horario, GPU idle, cuota y feedback ==========
 # ================= Bibliographic Reference Fetcher =================
 def fetch_zotero_item(item_key, user_id=ZOTERO_USER_ID, api_key=ZOTERO_API_KEY):
     """Queries Zotero API to fetch full item metadata including abstract and title."""
@@ -397,324 +182,7 @@ def fetch_zotero_item(item_key, user_id=ZOTERO_USER_ID, api_key=ZOTERO_API_KEY):
         print(f"   [WARN Zotero API] Error consultando item {item_key}: {e}", flush=True)
     return None
 
-# ================= Zotero MCP Client (Semantic Search + Bibliography Export) =================
-class ZoteroMCPClient:
-    """Minimal MCP client for the legacy SSE transport of zotero-mcp.
-
-    Opens a long-lived GET /sse stream (server sends 'event: endpoint' with the
-    POST path incl. session id), then sends JSON-RPC via POST to that path and
-    reads the correlated JSON-RPC responses from the SSE stream.
-    """
-
-    def __init__(self, base_url=ZOTERO_MCP_URL, timeout=90):
-        self.base_url = base_url
-        self.timeout = timeout
-        import threading
-        self._lock = threading.RLock()
-        self._post_path = None
-        self._sse_resp = None
-        self._conn = None
-        self._post_conn = None
-        self._next_id = 1
-        self._initialized = False
-        import http.client
-        from urllib.parse import urlparse
-        self._urlparse = urlparse
-        self._http = http.client
-
-    def _conn_cls(self, parsed):
-        return self._http.HTTPSConnection if parsed.scheme == "https" else self._http.HTTPConnection
-
-    def _connect_sse(self):
-        """Open the /sse stream and wait for the endpoint event."""
-        if self._post_path is not None:
-            return
-        parsed = self._urlparse(self.base_url)
-        conn = self._conn_cls(parsed)(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=self.timeout)
-        path = parsed.path or "/sse"
-        conn.request("GET", path, headers={"Accept": "text/event-stream"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            raw = resp.read().decode("utf-8", "replace")
-            conn.close()
-            raise RuntimeError(f"MCP SSE handshake failed: HTTP {resp.status} {raw[:200]}")
-        self._conn, self._sse_resp = conn, resp
-        # Parse SSE events until we get the endpoint
-        event = None
-        while self._post_path is None:
-            line = resp.fp.readline()
-            if not line:
-                raise RuntimeError("MCP SSE stream closed before endpoint event")
-            line = line.decode("utf-8", "replace").strip()
-            if line.startswith("event: "):
-                event = line[7:]
-            elif line.startswith("data: ") and event == "endpoint":
-                self._post_path = line[6:]
-
-    def _read_response(self, req_id):
-        """Read JSON-RPC responses from the SSE stream until the one matching req_id."""
-        resp = self._sse_resp
-        while True:
-            line = resp.fp.readline()
-            if not line:
-                raise RuntimeError("MCP SSE stream closed while waiting for response")
-            line = line.decode("utf-8", "replace").strip()
-            if not line.startswith("data: "):
-                continue
-            try:
-                msg = json.loads(line[6:])
-            except json.JSONDecodeError:
-                continue
-            if msg.get("id") == req_id:
-                return msg
-            # Not ours (notification or stale) -> keep reading
-
-    def _post(self, payload):
-        """Send a JSON-RPC POST and read the correlated response from the SSE stream."""
-        with self._lock:
-            return self._post_locked(payload)
-
-    def _post_locked(self, payload):
-        """Implementation of _post; must be called holding self._lock."""
-        self._connect_sse()
-        parsed = self._urlparse(self.base_url)
-        body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        req_id = payload.get("id")
-        if self._post_conn is not None:
-            try:
-                self._post_conn.close()
-            except Exception:
-                pass
-        self._post_conn = self._conn_cls(parsed)(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), timeout=self.timeout)
-        try:
-            self._post_conn.request("POST", self._post_path, body=body, headers=headers)
-            resp = self._post_conn.getresponse()
-            resp.read()
-            if resp.status not in (200, 202):
-                return {"error": {"code": -1, "message": f"MCP POST failed: HTTP {resp.status}"}}
-        except Exception as exc:
-            return {"error": {"code": -1, "message": f"MCP POST error: {exc}"}}
-        if req_id is None:
-            return {}
-        try:
-            return self._read_response(req_id)
-        except Exception as exc:
-            # Reset so the next call reconnects the SSE stream
-            self._post_path = None
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = self._sse_resp = None
-            return {"error": {"code": -1, "message": f"MCP response read error: {exc}"}}
-
-    def _ensure_session(self):
-        """Initialize handshake over the SSE session (once)."""
-        if self._initialized:
-            return
-        self._connect_sse()
-        self._post({
-            "jsonrpc": "2.0", "id": self._next_id, "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "wp-editorial-reviewer", "version": "1.1"}
-            }
-        })
-        self._next_id += 1
-        self._post({
-            "jsonrpc": "2.0", "method": "notifications/initialized",
-        })
-        self._initialized = True
-
-    def _reset_session(self):
-        """Drop the current SSE session so the next call opens a fresh one."""
-        self._post_path = None
-        self._initialized = False
-        for attr in ("_conn", "_sse_resp", "_post_conn"):
-            obj = getattr(self, attr, None)
-            if obj is not None:
-                try:
-                    obj.close()
-                except Exception:
-                    pass
-        self._conn = self._sse_resp = self._post_conn = None
-
-    def call_tool(self, tool_name, arguments, retries=1):
-        """Call an MCP tool by name with the given arguments dict.
-
-        Opens a FRESH SSE session per call (stale sessions on the server side
-        make POSTs silently vanish -> the client waits forever), and retries
-        once on any error.
-        """
-        last = None
-        for attempt in range(retries + 1):
-            try:
-                # Serialize reset+session+call: the shared SSE stream belongs to
-                # exactly one call at a time (reset closes it, post reads it).
-                with self._lock:
-                    self._reset_session()
-                    self._ensure_session()
-                    req_id = self._next_id
-                    self._next_id += 1
-                    resp = self._post({
-                        "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
-                        "params": {"name": tool_name, "arguments": arguments}
-                    })
-                if resp and "error" not in resp:
-                    return resp
-                last = resp or {"error": {"code": -1, "message": "empty MCP response"}}
-            except Exception as exc:
-                last = {"error": {"code": -1, "message": f"MCP call failed: {exc}"}}
-        return last
-
-    def semantic_search(self, query, limit=5):
-        """Run zotero_semantic_search and return parsed results list."""
-        resp = self.call_tool("zotero_semantic_search", {"query": query, "limit": limit})
-        return self._extract_content(resp)
-
-    def get_item_metadata(self, item_key):
-        """Fetch full metadata for a single Zotero item by key."""
-        resp = self.call_tool("zotero_get_item_metadata", {"item_key": item_key})
-        return self._extract_content(resp)
-
-    def export_bibliography(self, item_keys, style="american-medical-association", export_format="html"):
-        """Export a formatted bibliography for a list of item keys."""
-        resp = self.call_tool("zotero_export_bibliography", {
-            "item_keys": item_keys,
-            "style": style,
-            "export_format": export_format
-        })
-        return self._extract_content(resp)
-
-    @staticmethod
-    def _extract_content(resp):
-        """Extract text content from an MCP tools/call response."""
-        if not resp or "error" in resp:
-            err = resp.get("error", {}) if resp else {}
-            print(f"   [WARN MCP] Error: {err}", flush=True)
-            return None
-        result = resp.get("result", {})
-        content = result.get("content", [])
-        texts = []
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                texts.append(block.get("text", ""))
-        return "\n".join(texts) if texts else None
-
-
-# Module-level reusable client (lazy-initialized)
-_mcp_client = None
-
-def _get_mcp_client():
-    global _mcp_client
-    if _mcp_client is None:
-        _mcp_client = ZoteroMCPClient()
-    return _mcp_client
-
-
-def fetch_zotero_mcp_references(post_title, post_content_sample, limit=None):
-    """Use zotero-mcp semantic search to find relevant papers for the article topic.
-
-    Searches Zotero library by semantic similarity to the post title + content,
-    fetches full metadata for each hit, and returns references in the same format
-    as fetch_zotero_item().
-    """
-    if not ZOTERO_MCP_ENABLED:
-        return []
-
-    if limit is None:
-        limit = ZOTERO_MCP_SEARCH_LIMIT
-
-    # Build a search query from the title + first 500 chars of content
-    query = post_title.strip()
-    if not query:
-        # Extract first meaningful text from content
-        plain = re.sub(r'<[^>]+>', ' ', post_content_sample[:800])
-        plain = re.sub(r'\s+', ' ', plain).strip()
-        query = plain[:200]
-    if not query:
-        return []
-
-    try:
-        client = _get_mcp_client()
-        search_text = client.semantic_search(query, limit=limit)
-    except Exception as e:
-        print(f"   [WARN MCP] semantic_search failed: {e}", flush=True)
-        return []
-
-    if not search_text:
-        return []
-
-    # Parse item keys from the markdown search results (## N. Title lines + **Item Key:** XXXX)
-    item_keys = re.findall(r'\*\*Item Key:\*\*\s*([A-Za-z0-9]+)', search_text)
-    if not item_keys:
-        return []
-
-    references = []
-    for key in item_keys[:limit]:
-        try:
-            meta_text = client.get_item_metadata(key)
-        except Exception as e:
-            print(f"   [WARN MCP] get_item_metadata {key} failed: {e}", flush=True)
-            meta_text = None
-
-        ref = _parse_mcp_metadata(key, meta_text)
-        if ref and (ref.get("title") or ref.get("abstract")):
-            # Skip Zotero child items (notes/attachments) with non-informative titles
-            title_lower = (ref.get("title") or "").strip().lower()
-            if title_lower in ("abstract", "extra", "notes", "note", "attachment", "pdf", "full text", ""):
-                continue
-            references.append(ref)
-
-    return references
-
-
-def _parse_mcp_metadata(item_key, meta_text):
-    """Parse the markdown metadata response from zotero_get_item_metadata into a ref dict."""
-    if not meta_text:
-        return None
-
-    def extract_field(pattern, text):
-        m = re.search(pattern, text, re.IGNORECASE)
-        return m.group(1).strip() if m else ""
-
-    title = extract_field(r'\*\*Title:\*\*\s*(.+)', meta_text)
-    if not title:
-        # Fallback: "## Title" header
-        m = re.search(r'^##\s+(.+)', meta_text, re.MULTILINE)
-        title = m.group(1).strip() if m else ""
-
-    abstract = extract_field(r'\*\*Abstract:\*\*\s*(.*?)(?=\n\*\*|\Z)', meta_text, )
-    if not abstract:
-        abstract = extract_field(r'\*\*Abstract\s*Note:\*\*\s*(.*?)(?=\n\*\*|\Z)', meta_text)
-
-    authors = extract_field(r'\*\*Authors?\*\*:\s*(.+)', meta_text)
-    if not authors:
-        authors = extract_field(r'\*\*Creators?\*\*:\s*(.+)', meta_text)
-
-    publication = extract_field(r'\*\*Publication\*\*:\s*(.+)', meta_text)
-    if not publication:
-        publication = extract_field(r'\*\*Journal\*\*:\s*(.+)', meta_text)
-        if not publication:
-            publication = extract_field(r'\*\*Container[^*]*\*\*:\s*(.+)', meta_text)
-
-    doi = extract_field(r'\*\*DOI:\*\*\s*(.+)', meta_text)
-    date = extract_field(r'\*\*Date:\*\*\s*(.+)', meta_text)
-
-    return {
-        "source": "Zotero MCP",
-        "key": item_key,
-        "title": title,
-        "abstract": abstract,
-        "publication": publication,
-        "doi": doi,
-        "date": date,
-        "authors": authors
-    }
-
-
+# ================= Zotero MCP Client (Semantic Search + Bibliography Export) ==========
 def fetch_doi_metadata(doi):
     """Queries Crossref / Europe PMC for abstract and title given a DOI."""
     cleaned_doi = doi.replace("https://doi.org/", "").replace("http://dx.doi.org/", "").strip()
@@ -830,6 +298,7 @@ def extract_and_fetch_references(post_content, links, post_title=""):
     Also uses zotero-mcp semantic search to find relevant papers from the local
     Zotero library when the post has few or no explicit bibliographic references.
     """
+
     references = []
 
     # 1. Detect Zotpress shortcodes
@@ -871,6 +340,7 @@ def extract_and_fetch_references(post_content, links, post_title=""):
                     print(f"   [MCP] Referencia encontrada: {ref.get('title', '')[:60]}", flush=True)
 
     # 4. Detect external URLs in post content and links (videos, scales, external clinical portals)
+
     raw_urls = list(links) + re.findall(r'https?://[^\s"\'<>]+', post_content)
     cleaned_urls = []
     for u in raw_urls:
@@ -934,36 +404,7 @@ def extract_media_context(post_content):
             lines.append(f"  Texto previo a la figura: ...{it['contexto'][-160:]}")
     return "\n".join(lines) + "\n"
 
-# ================= WordPress Post Fetcher & Updater =================
-def fetch_post_by_id(post_id):
-    """Recupera una entrada concreta por ID, sin filtros de elegibilidad (solo testing)."""
-    php_code = f"""<?php
-$p = get_post({int(post_id)});
-if (!$p) {{ echo json_encode(array()); exit; }}
-$links = array();
-preg_match_all('/<a\\\\s+[^>]*href=[\\"\\\\\\'](http[^\\"\\\\\\']+)[\\"\\\\\\'][^>]*>/i', $p->post_content, $m_links);
-if (!empty($m_links[1])) {{ $links = array_slice(array_unique($m_links[1]), 0, 10); }}
-echo json_encode(array(array(
-    'id'           => $p->ID,
-    'title'        => $p->post_title,
-    'slug'         => $p->post_name,
-    'content'      => $p->post_content,
-    'has_zotpress' => (has_shortcode($p->post_content, 'zotpress') || strpos($p->post_content, '[zotpress') !== false),
-    'links'        => $links,
-    'char_count'   => mb_strlen(strip_tags($p->post_content))
-)));
-"""
-    out = run_remote_php(php_code)
-    if out:
-        try:
-            data = json.loads(out)
-            if data:
-                return data[0]
-        except Exception as e:
-            print(f"[ERROR] Parsing forced post JSON: {e}", flush=True)
-    return None
-
-
+# ================= WordPress Post Fetcher & Updater ==========
 def fetch_posts_to_review(limit=350):
     """Fetches published posts needing editorial review."""
     php_code = f"""<?php
@@ -996,6 +437,7 @@ $args = array(
                 'key'     => '_editorial_retry_count',
                 'compare' => 'NOT EXISTS'
             )
+
         )
     ),
     'orderby'        => 'ID',
@@ -1068,6 +510,7 @@ def save_editorial_revision_proposal(post_id, rewritten_data, references):
     except Exception as exc:
         print(f"⚠️  GATE figuras fallo post {post_id}: {exc}", flush=True)
 
+
     rewritten_b64 = base64.b64encode((rewritten_data.get("rewritten_content") or "").encode("utf-8")).decode("ascii")
     summary_b64 = base64.b64encode((rewritten_data.get("changes_summary") or "").encode("utf-8")).decode("ascii")
     refs_b64 = base64.b64encode(json.dumps(references, ensure_ascii=False).encode("utf-8")).decode("ascii")
@@ -1082,6 +525,7 @@ $rewritten = base64_decode($rewritten_b64);
 $summary = base64_decode($summary_b64);
 $refs = json_decode(base64_decode($refs_b64), true);
 
+
 update_post_meta($post_id, '_editorial_rewritten_content', $rewritten);
 update_post_meta($post_id, '_editorial_rewritten_summary', $summary);
 update_post_meta($post_id, '_editorial_reference_data', $refs);
@@ -1091,6 +535,7 @@ update_post_meta($post_id, '_editorial_review_date', current_time('mysql'));
 update_post_meta($post_id, '_editorial_review_status', 'reviewed');
 $__rc = (int) get_post_meta($post_id, '_editorial_retry_count', true);
 update_post_meta($post_id, '_editorial_retry_count', $__rc + 1);
+
 
 echo json_encode(array('success' => true));
 """
@@ -1109,6 +554,7 @@ def addslashes_php(s):
 
 # ================= LLM Article Rewriting Engine =================
 def generate_full_article_rewrite(post_title, post_content, references, has_zotpress, target_endpoint=None, feedback_context="", format_retry_hint="", media_context=""):
+
     """Uses LLM Pool (Intel ARC + AMD RX 480) to rewrite and expand the article with automatic failover."""
     ref_text = ""
     if references:
@@ -1198,6 +644,7 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
     if format_retry_hint:
         user_prompt += f"\n\nCORRECCIÓN DE FORMATO: {format_retry_hint}"
 
+
     endpoints_to_try = [target_endpoint] if target_endpoint else []
     for ep in LLM_ENDPOINTS:
         if ep not in endpoints_to_try:
@@ -1219,6 +666,7 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
             "temperature": 0.7,
             "max_tokens": min(3600, max(len(user_prompt) // 2, 1200)),
             "top_p": 0.9
+
         }).encode("utf-8")
 
         for attempt in range(2):
@@ -1263,6 +711,7 @@ def generate_full_article_rewrite(post_title, post_content, references, has_zotp
                                     # destroza (mojibake "IntroducciÃ³n").
                                     content_val = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), raw_content)
                                     content_val = content_val.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"').replace('\\/', '/')
+
                                 except Exception:
                                     content_val = raw_content
                                 return {
@@ -1381,6 +830,7 @@ def ensure_figcaptions(content, title=""):
     return content
 
 
+
 def process_single_post(idx, total, p):
     """Processes a single post on an assigned GPU endpoint."""
     if not RUNNING:
@@ -1392,6 +842,7 @@ def process_single_post(idx, total, p):
 
     # 1. Extraer y consultar referencias bibliográficas (Zotero / DOI / PubMed)
     refs = extract_and_fetch_references(p["content"], p["links"], p["title"])
+
     if refs:
         print(f"   [{p['id']}] 📚 {len(refs)} Referencia(s) leída(s) para #{p['id']}", flush=True)
     else:
@@ -1401,6 +852,7 @@ def process_single_post(idx, total, p):
     feedback_ctx = fetch_feedback_context(p["id"])
     if feedback_ctx:
         print(f"   [{p['id']}] 🗒️ Feedback de rechazos previos aplicado a la propuesta.", flush=True)
+
     result = generate_full_article_rewrite(
         post_title=p["title"],
         post_content=p["content"],
@@ -1453,6 +905,7 @@ def process_single_post(idx, total, p):
                 src_m = re.search(r'src=["\']([^"\']+)', media)
                 if not (src_m and src_m.group(1) and src_m.group(1) in result["rewritten_content"]):
                     result["rewritten_content"] += f"\n\n{media}\n"
+
 
         calc_shortcodes = re.findall(r'\[(?:[cC]alculator|cb_calculator|wpc_calc)[^\]]*\]', p["content"], re.IGNORECASE)
         for cs in calc_shortcodes:
@@ -1572,6 +1025,7 @@ def preflight_endpoints(wait_seconds=None):
 def run_editorial_cycle():
     start_time = datetime.now()
     quota = remaining_quota()
+
     print(f"\n=======================================================", flush=True)
     print(f"📖 INICIANDO CICLO DE REELABORACIÓN EDITORIAL (DUAL-GPU PARALELO): {start_time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print(f"=======================================================", flush=True)
@@ -1602,6 +1056,7 @@ def run_editorial_cycle():
         print(f"[FORCE] 🎯 Testing: se procesa únicamente la entrada #{FORCE_POST_ID} '{forced['title']}'.", flush=True)
     else:
         posts = fetch_posts_to_review(limit=min(BATCH_SIZE, quota))
+
     if not posts:
         print("[✓] No hay entradas pendientes de reelaboración editorial.", flush=True)
         return
@@ -1620,6 +1075,7 @@ def run_editorial_cycle():
             if not in_work_window() and not TEST_MODE:
                 print(f"[HORARIO] Fin de la franja nocturna ({WORK_WINDOW}); se detiene el encolado.", flush=True)
                 break
+
             futures.append(executor.submit(process_single_post, idx, len(posts), p))
 
         for f in futures:
@@ -1628,6 +1084,7 @@ def run_editorial_cycle():
                     processed_count += 1
                     save_daily_count(load_daily_count() + 1)
                     print(f"[CUOTA] Contador diario: {load_daily_count()}/{DAILY_LIMIT}", flush=True)
+
             except Exception as e:
                 print(f"[ERROR Worker] {e}", flush=True)
 
@@ -1643,6 +1100,7 @@ def run_editorial_cycle():
         run_media_cycle()
     except Exception as exc:
         print(f"[WARN] Pase de medios no ejecutado: {exc}", flush=True)
+
 
 def main():
     print("=======================================================", flush=True)
@@ -1662,6 +1120,7 @@ def main():
     while RUNNING:
         if wait_for_slot():
             run_editorial_cycle()
+
         if not RUNNING:
             break
         sleep_secs = int(CYCLE_INTERVAL_HOURS * 3600)

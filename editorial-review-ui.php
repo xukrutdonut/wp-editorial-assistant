@@ -8,42 +8,7 @@
 
 if (!defined('ABSPATH')) exit;
 
-// ================= 0. Gate de figuras =================
-// Rechaza propuestas con figuras inventadas, de hosts externos o sin texto alternativo.
-if (!function_exists('npt_figure_gate_issues')) {
-function npt_figure_gate_issues($html) {
-    $issues = array();
-    if (empty($html)) return $issues;
-    $allowed = array('neuropediatoolkit.org', 'www.neuropediatoolkit.org');
-    $fake = array('example.com', 'www.example.com', 'example.org', 'example.net',
-        'via.placeholder.com', 'placehold.co', 'placeholder.com', 'dummyimage.com',
-        'picsum.photos', 'lorempixel.com', 'source.unsplash.com', 'fakeimg.pl');
-    preg_match_all('/<img\b[^>]*>/i', $html, $m);
-    foreach ($m[0] as $tag) {
-        $src = preg_match('/\bsrc\s*=\s*["\']([^"\']*)["\']/i', $tag, $s) ? trim($s[1]) : '';
-        $alt = preg_match('/\balt\s*=\s*["\']([^"\']*)["\']/i', $tag, $a) ? trim($a[1]) : '';
-        if ($src === '' || $src === '#' || $src === '-') {
-            $issues[] = 'imagen sin src';
-            continue;
-        }
-        if (stripos($src, 'data:') === 0) {
-            if (strlen($src) > 250000) $issues[] = 'data URI >250KB';
-            if ($alt === '') $issues[] = 'data URI sin alt';
-            continue;
-        }
-        if (!preg_match('#^https?://#i', $src)) { $issues[] = 'src no absoluto: ' . $src; continue; }
-        $host = strtolower((string) parse_url($src, PHP_URL_HOST));
-        if (in_array($host, $fake, true)) { $issues[] = 'host de ejemplo: ' . $host . ' (' . $src . ')'; continue; }
-        if (!in_array($host, $allowed, true)) $issues[] = 'host externo: ' . $host . ' (' . $src . ')';
-        if ($alt === '') $issues[] = 'sin alt: ' . basename((string) parse_url($src, PHP_URL_PATH));
-    }
-    foreach (array('/figure\s+id\s*=/i', '/\{\{\s*\w+\s*\}\}/', '/\bVIDEO_ID\b/', '/\bTBD\b/', '/lorem ipsum/i') as $re) {
-        if (preg_match($re, $html)) $issues[] = 'marcador de relleno en el contenido';
-    }
-    return array_values(array_unique($issues));
-}
-}
-
+// ================= 0. Gate de figuras ==========
 // ================= 1. AJAX Handlers =================
 add_action('wp_ajax_apply_editorial_revision', 'handle_apply_editorial_revision');
 function handle_apply_editorial_revision() {
@@ -76,6 +41,7 @@ function handle_apply_editorial_revision() {
             'issues'  => $gate
         ));
     }
+
 
     // Actualizar el post (esto crea automáticamente una revisión nativa en WordPress)
     $update_result = wp_update_post(array(
@@ -112,6 +78,7 @@ function npt_discard_reasons() {
         'other'     => 'Otro motivo (especificar)',
     );
 }
+
 
 function handle_discard_editorial_revision() {
     check_ajax_referer('editorial_revision_nonce', 'nonce');
@@ -174,99 +141,7 @@ function handle_discard_editorial_revision() {
     ));
 }
 
-// ================= 1c. Encuesta de rechazo (modal reutilizable) =================
-add_action('admin_footer', function() {
-    $screen = function_exists('get_current_screen') ? get_current_screen() : null;
-    $is_our_page = $screen && (
-        (isset($screen->id) && strpos($screen->id, 'editorial') !== false) ||
-        ($screen->base === 'post' && $screen->post_type === 'post')
-    );
-    if (!$is_our_page) return;
-
-    $reasons = npt_discard_reasons();
-    ?>
-    <div id="npt-feedback-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:100000;">
-      <div style="position:absolute;top:8%;left:50%;transform:translateX(-50%);width:560px;max-width:94vw;background:#fff;border-radius:8px;box-shadow:0 12px 40px rgba(0,0,0,.35);font-size:13px;color:#1d2327;">
-        <div style="padding:14px 18px;border-bottom:1px solid #dcdcde;display:flex;justify-content:space-between;align-items:center;">
-          <strong style="font-size:14px;">¿Por qué rechazas esta propuesta?</strong>
-          <span style="color:#787c82;">Ayuda a mejorar la siguiente</span>
-        </div>
-        <div style="padding:16px 18px;">
-          <label style="display:block;font-weight:600;margin-bottom:6px;">Motivo <span style="color:#d63638;">*</span></label>
-          <select id="npt-feedback-reason" style="width:100%;margin-bottom:12px;">
-            <option value="">— Selecciona un motivo —</option>
-            <?php foreach ($reasons as $k => $label): ?>
-              <option value="<?php echo esc_attr($k); ?>"><?php echo esc_html($label); ?></option>
-            <?php endforeach; ?>
-          </select>
-
-          <label style="display:block;font-weight:600;margin-bottom:6px;">Comentario (opcional)</label>
-          <textarea id="npt-feedback-comment" rows="4" maxlength="1000" placeholder="Ej.: la segunda sección inventa cifras de prevalencia que no están en las fuentes; mantén los datos del original."
-                    style="width:100%;resize:vertical;"></textarea>
-
-          <p id="npt-feedback-error" style="display:none;color:#d63638;margin:8px 0 0;"></p>
-          <p style="color:#646970;margin:8px 0 0;">El motivo, junto con tu comentario, se guarda en la entrada y se inyecta en el prompt de la próxima propuesta.</p>
-        </div>
-        <div style="padding:12px 18px;border-top:1px solid #dcdcde;display:flex;justify-content:flex-end;gap:8px;">
-          <button type="button" class="button" id="npt-feedback-cancel">Cancelar</button>
-          <button type="button" class="button button-primary" id="npt-feedback-send">Descartar y enviar</button>
-        </div>
-      </div>
-    </div>
-    <script>
-    window.nptRejectWithSurvey = function(postId, done) {
-        var overlay = document.getElementById('npt-feedback-overlay');
-        var sel     = document.getElementById('npt-feedback-reason');
-        var txt     = document.getElementById('npt-feedback-comment');
-        var err     = document.getElementById('npt-feedback-error');
-
-        sel.value = ''; txt.value = ''; err.style.display = 'none';
-        overlay.style.display = 'block';
-        sel.focus();
-
-        function close() {
-            overlay.style.display = 'none';
-            document.getElementById('npt-feedback-send').onclick = null;
-            document.getElementById('npt-feedback-cancel').onclick = null;
-        }
-
-        document.getElementById('npt-feedback-cancel').onclick = close;
-
-        document.getElementById('npt-feedback-send').onclick = function() {
-            if (!sel.value) {
-                err.textContent = 'Selecciona un motivo.';
-                err.style.display = 'block';
-                return;
-            }
-            var btn = this;
-            btn.disabled = true;
-            jQuery.post(ajaxurl, {
-                action: 'discard_editorial_revision',
-                post_id: postId,
-                nonce: '<?php echo wp_create_nonce('editorial_revision_nonce'); ?>',
-                feedback_reason: sel.value,
-                feedback_comment: txt.value
-            }, function(response) {
-                btn.disabled = false;
-                if (response && response.success) {
-                    close();
-                    if (typeof done === 'function') { done(response); }
-                    else { alert(response.data.message); window.location.reload(); }
-                } else {
-                    err.textContent = 'Error: ' + (response && response.data ? response.data.message : 'desconocido');
-                    err.style.display = 'block';
-                }
-            }).fail(function() {
-                btn.disabled = false;
-                err.textContent = 'Error de red. Inténtalo de nuevo.';
-                err.style.display = 'block';
-            });
-        };
-    };
-    </script>
-    <?php
-});
-
+// ================= 1c. Encuesta de rechazo (modal reutilizable) ==========
 // ================= 2. Admin Menu: Dedicated Review Hub =================
 add_action('admin_menu', function() {
     add_submenu_page(
@@ -481,6 +356,7 @@ function render_editorial_proposals_hub_page() {
         window.nptRejectWithSurvey(postId, function(response) {
             alert(response.data.message);
             window.location.reload();
+
         });
     }
     </script>
@@ -719,6 +595,7 @@ function render_editorial_version_control_box($post) {
         window.nptRejectWithSurvey(<?php echo $post->ID; ?>, function(response) {
             alert(response.data.message);
             window.location.reload();
+
         });
     }
     </script>

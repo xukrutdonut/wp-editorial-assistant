@@ -13,7 +13,11 @@ services:
       - WP_PATH=/home/u691704582/domains/neuropediatoolkit.org/public_html/
       - LLM_API_URL=http://192.168.0.100:8090/v1
       - LLM_MODEL=qwen3.8-35b-a3b
-      - LLM_ENDPOINTS_JSON=[{"url":"http://192.168.0.100:8090/v1","model":"qwen3.8-35b-a3b","name":"ninfer V100 Qwen3.8 35B A3B"}]
+      - LLM_ENDPOINTS_JSON=[
+          {"url":"http://192.168.0.100:8090/v1",
+           "model":"qwen3.8-35b-a3b",
+           "name":"ninfer V100 Qwen3.8 35B A3B"}
+        ]
       - ZOTERO_MCP_ENABLED=true
       - ZOTERO_MCP_URL=http://192.168.0.100:8766/sse
       - NUM_WORKERS=1
