@@ -1,0 +1,62 @@
+version: '3.8'
+
+services:
+  reviewer:
+    image: 192.168.0.101:5555/wp-editorial-reviewer:latest
+    environment:
+      - PYTHONUNBUFFERED=1
+      - TZ=Europe/Madrid
+      - SSH_HOST=89.117.169.108
+      - SSH_PORT=65002
+      - SSH_USER=u691704582
+      - SSH_PASS=Mayo-1968
+      - WP_PATH=/home/u691704582/domains/neuropediatoolkit.org/public_html/
+      - LLM_API_URL=http://192.168.0.100:8090/v1
+      - LLM_MODEL=qwen3.8-35b-a3b
+      - LLM_ENDPOINTS_JSON=[{"url":"http://192.168.0.100:8090/v1","model":"qwen3.8-35b-a3b","name":"ninfer V100 Qwen3.8 35B A3B"}]
+      - ZOTERO_MCP_ENABLED=true
+      - ZOTERO_MCP_URL=http://192.168.0.100:8766/sse
+      - NUM_WORKERS=1
+      - LLM_TIMEOUT=1800
+      - DAILY_LIMIT=10
+      - WORK_WINDOW=23:00-07:00
+      - RETRY_MAX=3
+      - EDITORIAL_STATE_DIR=/data
+      - GPU_IDLE_REQUIRED=true
+      - GPU_BUSY_MAX_PCT=20
+      - GPU_SSH_HOST=192.168.0.100
+      - GPU_SSH_USER=arkantu
+      - GPU_CARD=card1
+      - GPU_PROBE_TIMEOUT=90
+      - GPU_SSH_KEY=/run/secrets/gpu_ssh_key
+      - SLOT_POLL_SECONDS=300
+      - TEST_MODE=true
+      - BATCH_SIZE=10
+      - CYCLE_INTERVAL_HOURS=1
+      - AUTO_SAVE_PROPOSALS=true
+      - MEDIA_PASS_ENABLED=true
+      - MEDIA_AUTOAPPLY_CAPTIONS=true
+      - MEDIA_BATCH=15
+      - MEDIA_CANDIDATES=6
+      - MEDIA_MIN_WIDTH=900
+    volumes:
+      - editorial-state:/data
+    secrets:
+      - gpu_ssh_key
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 15s
+        max_attempts: 10
+        window: 120s
+      placement:
+        constraints:
+          - node.hostname == raspberrypi5-2-manager
+
+volumes:
+  editorial-state:
+
+secrets:
+  gpu_ssh_key:
+    file: /home/arkantu/.ssh/id_rsa
